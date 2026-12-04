@@ -121,10 +121,12 @@ def save_settings(**kw):
 # --------------------------------------------------------------------------- scanning
 def scan(text):
     # links pasted back to back (no line break between them) get split apart again
-    text = re.sub(r"(?<=\S)(?=https?://)", "\n", text.strip())
+    text = re.sub(r"(?<=\S)(?=https?://)", "\n", (text or "").strip())
     if fgdl.PAGE_RE.search(text) or fgdl.DN_RE.search(text):
         title = "Links"
     else:
+        if not re.fullmatch(r"https?://\S+", text):
+            raise ValueError("Paste a page URL (starting with http) or host links.")
         r = sess.s.get(text, timeout=30)
         r.raise_for_status()
         text = r.text
@@ -215,9 +217,16 @@ class Engine:
 
     def start(self, files, out, conns, title="", mirror=True):
         if self.running or self.cancelling:
-            return
+            raise ValueError("A transfer is already running.")
+        out = os.path.expandvars(os.path.expanduser((out or "").strip()))
+        if not out or not Path(out).is_absolute():
+            raise ValueError("Choose a full download folder path, e.g. C:\\Users\\you\\Downloads\\Game.")
         Path(out).mkdir(parents=True, exist_ok=True)
-        self.out, self.conns, self.msg, self.title = out, max(1, int(conns)), "", title
+        try:
+            conns = max(1, min(32, int(conns)))
+        except (TypeError, ValueError):
+            conns = 8
+        self.out, self.conns, self.msg, self.title = out, conns, "", title
         self.mirror = bool(mirror)
         sess.blocked = False
         if self.dn_sess:
@@ -297,17 +306,25 @@ class Engine:
             f["status"], f["error"] = "done", ""
         # "stopped": run() marks it paused
 
-    def cancel(self):
+    def cancel(self, delete=True):
         if self.cancelling or not self.files:
             return
         self.cancelling, self.msg = True, ""
         self.stop.set()
-        threading.Thread(target=self._cancel, daemon=True).start()
+        threading.Thread(target=self._cancel, args=(delete,), daemon=True).start()
 
-    def _cancel(self):
-        """Delete this download's files (finished and partial), then the folder if nothing else is in it."""
+    def _cancel(self, delete):
+        """Stop, and with delete also remove this download's files (finished and partial),
+        then the folder if nothing else is in it. Without delete, .part files stay for resuming."""
         if self.thread:
             self.thread.join(timeout=120)
+        if not delete:
+            with self.lock:
+                self.files = []
+            self.msg = (f"Cancelled - files kept in {self.out}. "
+                        "Fetch the same source into this folder to resume.")
+            self.cancelling = False
+            return
         out, deleted = Path(self.out), 0
         with self.lock:
             files_snapshot = list(self.files)
@@ -337,13 +354,15 @@ class Engine:
     def status(self):
         now = time.time()
         out, tot_done, tot_all, speed = [], 0, 0, 0.0
-        with self.lock:
+        with self.lock:  # polls run on several server threads; keep the speed samples consistent
             files_snapshot = list(self.files)
+            for f in files_snapshot:
+                s = f["_s"]
+                s.append((now, f["done"]))
+                while len(s) > 2 and now - s[0][0] > 5:
+                    s.pop(0)
         for f in files_snapshot:
             s = f["_s"]
-            s.append((now, f["done"]))
-            while len(s) > 2 and now - s[0][0] > 5:
-                s.pop(0)
             f["speed"] = (s[-1][1] - s[0][1]) / max(0.5, s[-1][0] - s[0][0]) if f["status"] == "downloading" else 0
             speed += f["speed"]
             tot_done += f["done"]
@@ -450,7 +469,7 @@ class Handler(BaseHTTPRequestHandler):
                 save_settings(mirror=bool(body.get("on")))
                 return self.send(200, "{}")
             if self.path == "/api/cancel":
-                engine.cancel()
+                engine.cancel(delete=bool(body.get("delete")))
                 return self.send(200, "{}")
             if self.path == "/api/pause":
                 engine.stop.set()
@@ -608,6 +627,7 @@ border-radius:0;font:600 13px var(--mono);outline:none;-moz-appearance:textfield
 .btn-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .btn-row+.btn,.btn+.btn-block,.btn-block+.btn-block{margin-top:8px}
 .confirm{margin-top:9px;border:1px solid var(--line);padding:10px;background:var(--panel-2)}
+.confirm .btn-back{display:flex;width:100%;margin-top:8px}
 .confirm p{margin:0 0 9px;font:600 9.5px/1.45 var(--ui);letter-spacing:.05em;text-transform:uppercase}
 .err{margin-top:8px;font:600 10px/1.45 var(--mono);text-transform:uppercase;color:var(--ink);
 border:1px solid var(--line);padding:6px 8px;background:repeating-linear-gradient(135deg,transparent 0 5px,var(--hatch) 5px 6px)}
@@ -819,13 +839,14 @@ border:1px solid var(--line);font:600 9.5px/1.5 var(--mono);letter-spacing:.04em
           <button class="btn" id="resumeBtn" onclick="api('resume')">Resume</button>
         </div>
         <button class="btn btn-block" id="openBtn" onclick="api('open')">Open folder</button>
-        <button class="btn btn-danger btn-block" id="cancelBtn" onclick="askCancel(true)">Cancel &amp; delete files</button>
+        <button class="btn btn-danger btn-block" id="cancelBtn" onclick="askCancel(true)">Cancel download</button>
         <div class="confirm hidden" id="confirm">
-          <p id="confirmText">Stop and delete every file from this download?</p>
+          <p id="confirmText">Stop this download. Also delete the files it saved?</p>
           <div class="btn-row">
-            <button class="btn" onclick="askCancel(false)">Keep</button>
-            <button class="btn btn-danger-solid" onclick="doCancel()">Delete</button>
+            <button class="btn" onclick="doCancel(false)">Keep files</button>
+            <button class="btn btn-danger-solid" onclick="doCancel(true)">Delete files</button>
           </div>
+          <button class="btn btn-tiny btn-back" onclick="askCancel(false)">Back - keep downloading</button>
         </div>
       </div>
     </div>
@@ -889,6 +910,7 @@ const TOKEN='__TOKEN__';
 const FIN=['done','skipped'];
 const $=id=>document.getElementById(id);
 let files=[],sel=new Set(),title='',last=null,confirming=false,timer=null,toastTimer=null,intro=false,scanning=false;
+let mode='',rowCache=[],lastMsg='';
 let theme=document.documentElement.dataset.theme;
 
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
@@ -938,6 +960,7 @@ async function doScan(){
     $('mMirror').textContent=d.mirrors?d.mirrors.mirror:0;
     $('gsub').textContent=`${files.length} part${files.length===1?'':'s'} · ${sel.size} selected`;
     intro=true;
+    renderPick();
     await poll();
   }catch(e){
     $('scanErr').textContent=e.message;
@@ -975,7 +998,7 @@ function renderPick(){
       <button type="button" class="band-btn" onclick="toggleKind('${k}')">${on===group.length?'Clear':'All'}</button></div></td></tr>`;
     for(const [f,i] of group)html+=rowHtml(f,i,++shown,intro);
   }
-  intro=false;
+  intro=false;mode='pick';rowCache=[];
   $('rows').innerHTML=html;
   $('thead').classList.toggle('hidden',!files.length);
   $('empty').classList.toggle('hidden',!!files.length);
@@ -1016,6 +1039,7 @@ async function clearAll(){
   files=[];sel.clear();title='';
   $('gtitle').textContent='No source';$('gsub').textContent='Paste a link to load a manifest';
   $('mPrimary').textContent='—';$('mMirror').textContent='—';$('startErr').textContent='';
+  renderPick();
   await poll();
 }
 async function browse(){try{const d=await post('browse');if(d.path)$('out').value=d.path.replace(/\//g,'\\')}catch(e){}}
@@ -1029,7 +1053,7 @@ async function start(){
   }catch(e){$('startErr').textContent=e.message}
 }
 function askCancel(on){confirming=on;if(last)render(last)}
-async function doCancel(){confirming=false;try{await post('cancel')}catch(e){toast(e.message)}poll()}
+async function doCancel(del){confirming=false;try{await post('cancel',{delete:del})}catch(e){toast(e.message)}poll()}
 
 /* ------------------------------------------------------------------ transfer */
 function statusInfo(f){
@@ -1051,11 +1075,10 @@ function renderTransfer(s){
   const failed=s.files.filter(f=>f.status==='failed').length;
   const paused=s.files.some(f=>f.status==='paused');
   const unfinished=n-fin;
-  let rows='';
-  s.files.forEach((f,i)=>{
+  const html=s.files.map((f,i)=>{
     const st=statusInfo(f);
     const via=f.via==='datanodes';
-    rows+=`<tr class="frow ${st.live?'live':''} ${via?'via-dn':''}">
+    return `<tr class="frow ${st.live?'live':''} ${via?'via-dn':''}">
       <td class="c-ck"><span class="tick ${st.cls}" aria-hidden="true"></span></td>
       <td class="c-idx">${pad(i+1)}</td>
       <td class="c-name"><span class="nm" title="${esc(f.name)}">${esc(f.name)}</span>
@@ -1066,13 +1089,19 @@ function renderTransfer(s){
       <td class="c-state"><span class="stamp ${st.cls}">${st.label}</span></td>
     </tr>`;
   });
-  $('rows').innerHTML=rows;
+  // only touch rows that changed, so hover, selection and the bar transitions survive each poll
+  const body=$('rows');
+  if(mode!=='transfer'||rowCache.length!==html.length){
+    body.innerHTML=html.join('');
+  }else{
+    html.forEach((h,i)=>{if(h!==rowCache[i])body.rows[i].outerHTML=h});
+  }
+  rowCache=html;mode='transfer';
   $('thead').classList.remove('hidden');
   $('empty').classList.add('hidden');
   $('paneLabel').textContent='Transfer';
   $('paneCount').textContent=`${fin}/${n} done`;
   $('footLeft').textContent=`${fin} done${failed?` · ${failed} failed`:''}${paused?' · paused':''}`;
-  $('footRight').textContent=`${fmt(s.done)} / ${fmt(s.total)}`;
   $('pickTools').classList.add('hidden');
   $('runTools').classList.remove('hidden');
   $('setupBlock').classList.add('hidden');
@@ -1086,16 +1115,24 @@ function renderTransfer(s){
   $('rFolder').textContent=s.out?(s.out.split(/[\\/]/).filter(Boolean).pop()||s.out):'—';
   $('rFolder').title=s.out||'';
 
-  const frac=n?(fin+s.files.filter(f=>f.total&&!FIN.includes(f.status)).reduce((a,f)=>a+f.done/f.total,0))/n:0;
+  // parts not started yet have no size; FitGirl parts are near-equal, so estimate them from the known ones
+  const known=s.files.filter(f=>f.total>0);
+  const avg=known.length?known.reduce((a,f)=>a+f.total,0)/known.length:0;
+  const exact=known.length===n;
+  const est=s.files.reduce((a,f)=>a+(f.total||Math.max(f.done,avg)),0);
+  const sizeTxt=`${fmt(s.done)} / ${exact||!est?'':'~'}${est?fmt(est):'?'}`;
+  const frac=est?Math.min(1,s.done/est):(n?fin/n:0);
   const pct=Math.max(0,Math.min(100,Math.floor(frac*100)));
   $('pct').innerHTML=`${pct}<small>%</small>`;
-  $('rState').textContent=s.cancelling?'Deleting':s.running?'Running':unfinished?'Halted':'Complete';
+  $('rState').textContent=s.cancelling?'Stopping':s.running?'Running':unfinished?'Halted':'Complete';
   $('rSpeed').textContent=s.running&&s.speed?fmt(s.speed)+'/s':'—';
-  $('rEta').textContent=s.running&&s.speed&&s.files.every(f=>f.total||FIN.includes(f.status))?tm((s.total-s.done)/s.speed)||'—':'—';
-  $('rBytes').textContent=`${fmt(s.done)} / ${fmt(s.total)}`;
+  const eta=s.running&&s.speed&&est?tm((est-s.done)/s.speed):'';
+  $('rEta').textContent=eta?(exact?'':'~')+eta:'—';
+  $('rBytes').textContent=sizeTxt;
 
-  $('statusWord').textContent=s.cancelling?'Deleting':s.running?'Transferring':unfinished?'Halted':'Complete';
-  $('statusNum').textContent=`${fmt(s.done)} / ${fmt(s.total)}`;
+  $('statusWord').textContent=s.cancelling?'Stopping':s.running?`Transferring · ${fin}/${n} parts`:unfinished?'Halted':'Complete';
+  $('statusNum').textContent=`${sizeTxt} · ${pct}%`;
+  $('footRight').textContent=sizeTxt;
   $('tbar').style.width=(frac*100)+'%';
 
   $('pauseBtn').disabled=!s.running||s.cancelling;
@@ -1106,7 +1143,7 @@ function renderTransfer(s){
   if(!canCancel)confirming=false;
   $('cancelBtn').classList.toggle('hidden',!canCancel||confirming);
   $('confirm').classList.toggle('hidden',!confirming);
-  $('confirmText').textContent=`Stop and delete the ${n} file${n===1?'':'s'} from this download?`;
+  $('confirmText').textContent=`Stop this download. Also delete the ${n} file${n===1?'':'s'} it saved (finished and partial)?`;
   $('startBtn').disabled=true;
 }
 function render(s){
@@ -1118,13 +1155,15 @@ function render(s){
   if(has){
     renderTransfer(s);
   }else{
-    renderPick();
+    // rebuilding the picker on every idle poll would steal keyboard focus from its checkboxes
+    if(mode!=='pick')renderPick();
     $('statusWord').textContent='Ready';
     $('statusNum').textContent='0 B';
     $('tbar').style.width='0%';
     $('startBtn').disabled=!sel.size;
-    if(s.msg)toast(s.msg);
   }
+  if(s.msg&&s.msg!==lastMsg&&!has)toast(s.msg);
+  lastMsg=s.msg;
 }
 async function poll(){
   clearTimeout(timer);
@@ -1157,8 +1196,9 @@ def main():
     url = f"http://127.0.0.1:{PORT}"
     try:
         import webview  # pywebview: real app window
+        bg = "#e7e4dc" if load_settings().get("theme") == "light" else "#0b0b0a"  # matches --bg, no flash
         webview.create_window("FG Downloader", url, width=1080, height=860, min_size=(640, 600),
-                              background_color="#0b0d10")
+                              background_color=bg)
         webview.start()
     except Exception:
         webbrowser.open(url)
@@ -1168,7 +1208,8 @@ def main():
         except KeyboardInterrupt:
             pass
     engine.stop.set()
-    time.sleep(1.5)  # let downloads save their resume state
+    if engine.thread:
+        engine.thread.join(timeout=10)  # let downloads save their resume state
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ FG Downloader accelerates large file downloads using concurrent HTTP Range segme
 
 ### Setup
 ```bash
-git clone [https://github.com/aadhithcj/fg.git](https://github.com/aadhithcj/fg.git)
+git clone https://github.com/aadhithcj/fg.git
 cd fg
 pip install -r requirements.txt
 ```
@@ -52,9 +52,10 @@ python fgdl.py -i links.txt -o ./downloads -c 8
 
 Options:
 - `-i, --input`: Input URL or path to text/HTML file with links.
-- `-o, --output`: Target directory for downloaded files.
-- `-c, --conns`: Number of parallel connections per file (default: 8).
+- `-o, --out`: Target directory for downloaded files (default: `downloads`).
+- `-c, --connections`: Number of parallel connections per file (default: 8).
 - `-j, --jobs`: Number of files to download concurrently (default: 1).
+- `-r, --retries`: Attempts per file before giving up (default: 6).
 - `--browser`: Enable interactive browser fallback for challenge resolution.
 
 ---

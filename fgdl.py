@@ -51,7 +51,6 @@ STATE_DIR = Path.home() / ".fgdl"
 _LEGACY_DIR = Path.home() / ".ffdl"
 if not STATE_DIR.exists() and _LEGACY_DIR.exists():
     try:
-        import shutil
         shutil.copytree(_LEGACY_DIR, STATE_DIR)
     except Exception:
         pass
@@ -521,49 +520,62 @@ def probe_size(sess, dl, referer):
         r.close()
 
 
-def fetch_segment(sess, dl, referer, path, seg, bar, lock, stop):
-    """seg = [start, end, done]; keeps going (and re-requesting) until the range is complete."""
-    stalls, last = 0, "no data received"
-    while seg[0] + seg[2] <= seg[1] and not stop.is_set():
-        pos = seg[0] + seg[2]
-        before = seg[2]
-        try:
-            r = sess.get(dl, headers={"Referer": referer, "Range": f"bytes={pos}-{seg[1]}"},
-                         stream=True, timeout=(30, 60))
-            try:
-                if r.status_code != 206:
-                    raise IOError(f"segment got HTTP {r.status_code}")
-                with open(path, "r+b") as f:
-                    f.seek(pos)
-                    for chunk in r.iter_content(CHUNK):
-                        if stop.is_set():
-                            return
-                        if not chunk:
-                            continue
-                        room = seg[1] + 1 - (seg[0] + seg[2])
-                        chunk = chunk[:room]
-                        f.write(chunk)
-                        f.flush()
-                        with lock:
-                            seg[2] += len(chunk)
-                            bar.update(len(chunk))
-            finally:
-                r.close()
-        except NeedBrowser:
-            raise
-        except Exception as e:
-            last = e
-        if seg[2] == before:
-            stalls += 1
-            if stalls >= 6:
-                raise IOError(f"segment kept failing: {last}")
-            stop.wait(min(30, 3 * stalls))
-        else:
-            stalls = 0
+SPLIT_MIN = 4 << 20   # a busy segment is only split if both halves get at least this much
+HEDGE_STALL = 6       # seconds without progress before an idle connection races a segment
+HEDGE_TAIL = 12       # race a segment whose own speed would need longer than this to finish
+HEDGE_WARMUP = 4      # give a fresh connection this long before judging its speed
+SEG_TRIES = 6         # failed attempts in a row (no bytes at all) before the file fails
+
+
+def _left(seg):
+    return seg[1] - (seg[0] + seg[2]) + 1
+
+
+def fetch_range(sess, dl, referer, path, seg, pos, mark, bar, lock, stop):
+    """One request for seg = [start, end, done] from byte pos; returns the bytes it added.
+    The segment's end can shrink while this runs (it got split), and another connection may
+    race the same bytes. Both get identical data from the server, so overlapping writes are
+    harmless; done only ever grows to the furthest byte that is on disk."""
+    with lock:
+        end = seg[1]
+    gained = 0
+    r = sess.get(dl, headers={"Referer": referer, "Range": f"bytes={pos}-{end}"},
+                 stream=True, timeout=(30, 60))
+    try:
+        if r.status_code != 206:
+            raise IOError(f"segment got HTTP {r.status_code}")
+        with open(path, "r+b") as f:
+            f.seek(pos)
+            for chunk in r.iter_content(CHUNK):
+                if stop.is_set():
+                    return gained
+                if not chunk:
+                    continue
+                with lock:
+                    room = seg[1] + 1 - pos
+                if room <= 0 or _left(seg) <= 0:
+                    return gained  # split off, or the racing connection finished it
+                chunk = chunk[:room]
+                f.write(chunk)
+                f.flush()  # on disk before the saved state may count it
+                pos += len(chunk)
+                with lock:
+                    new = min(pos, seg[1] + 1) - seg[0]
+                    if new > seg[2]:
+                        bar.update(new - seg[2])
+                        gained += new - seg[2]
+                        seg[2] = new
+                        mark(seg)
+    finally:
+        r.close()
+    return gained
 
 
 def download_segmented(sess, item, dl, tmp, total, conns, make_bar, cancel):
-    """Returns True when complete, False if cancelled (state is saved for resume)."""
+    """Returns True when complete, False if cancelled (state is saved for resume).
+    conns workers share the segments: when one runs out of work it splits the biggest
+    remaining segment, and near the end it races a stalled or slow one, so no connection
+    sits idle while a single slow segment holds the file back."""
     state_file = tmp.with_name(tmp.name + ".json")
     segs = None
     if tmp.exists() and state_file.exists():
@@ -581,6 +593,75 @@ def download_segmented(sess, item, dl, tmp, total, conns, make_bar, cancel):
     done0 = sum(sg[2] for sg in segs)
     lock = threading.Lock()
     stop = threading.Event()
+    errors = []
+    # per segment: live connections, last progress, owner's start time/bytes, failures, retry time
+    meta = {id(sg): {"n": 0, "t": 0.0, "t0": 0.0, "d0": 0, "fails": 0, "retry": 0.0} for sg in segs}
+
+    def mark(sg):
+        meta[id(sg)]["t"] = time.time()
+
+    def pick():
+        """Called under lock: the segment a free worker should fetch, None to wait, "done" to quit."""
+        now = time.time()
+        live = [sg for sg in segs if _left(sg) > 0]
+        if not live:
+            return "done"
+        for sg in live:
+            m = meta[id(sg)]
+            if m["n"] == 0 and now >= m["retry"]:
+                m.update(n=1, t=now, t0=now, d0=sg[2])
+                return sg
+        busy = [sg for sg in live if meta[id(sg)]["n"]]
+        big = max(busy, key=_left, default=None)
+        if big and _left(big) >= 2 * SPLIT_MIN:
+            mid = big[0] + big[2] + _left(big) // 2
+            new = [mid, big[1], 0]
+            big[1] = mid - 1
+            segs.append(new)
+            meta[id(new)] = {"n": 1, "t": now, "t0": now, "d0": 0, "fails": 0, "retry": 0.0}
+            return new
+        for sg in busy:
+            m = meta[id(sg)]
+            if m["n"] != 1 or now - m["t0"] < HEDGE_WARMUP:
+                continue
+            rate = (sg[2] - m["d0"]) / (now - m["t0"])
+            if now - m["t"] > HEDGE_STALL or _left(sg) > rate * HEDGE_TAIL:
+                m["n"] = 2
+                return sg
+        return None
+
+    def worker():
+        while not stop.is_set():
+            with lock:
+                sg = pick()
+                if isinstance(sg, list):
+                    pos = sg[0] + sg[2]
+            if sg == "done":
+                return
+            if sg is None:
+                stop.wait(0.5)
+                continue
+            gained, err = 0, None
+            try:
+                gained = fetch_range(sess, dl, item.page, tmp, sg, pos, mark, bar, lock, stop)
+            except NeedBrowser as e:
+                errors.append(e)
+                stop.set()
+                return
+            except Exception as e:
+                err = e
+            with lock:
+                m = meta[id(sg)]
+                m["n"] -= 1
+                if gained:
+                    m["fails"] = 0
+                elif _left(sg) > 0 and not stop.is_set():
+                    m["fails"] += 1
+                    m["retry"] = time.time() + min(30, 3 * m["fails"])
+                    if m["fails"] >= SEG_TRIES:
+                        errors.append(IOError(f"segment kept failing: {err or 'no data received'}"))
+                        stop.set()
+                        return
 
     def save():
         with lock:
@@ -590,14 +671,14 @@ def download_segmented(sess, item, dl, tmp, total, conns, make_bar, cancel):
         os.replace(tmp_state, state_file)
 
     with make_bar(total, done0) as bar:
-        # fewer connections than saved segments: the extra segments wait their turn
-        with ThreadPoolExecutor(max_workers=max(1, min(conns, len(segs)))) as ex:
-            futs = [ex.submit(fetch_segment, sess, dl, item.page, tmp, sg, bar, lock, stop) for sg in segs]
+        # never more than conns connections: hedges and splits use a worker that ran out of work
+        with ThreadPoolExecutor(max_workers=max(1, conns)) as ex:
+            futs = [ex.submit(worker) for _ in range(max(1, conns))]
             try:
                 while not all(f.done() for f in futs):
-                    time.sleep(1)
+                    cancel.wait(1)
                     save()
-                    if cancel.is_set() or any(f.done() and f.exception() for f in futs):
+                    if cancel.is_set() or errors:
                         stop.set()
                         break
                 for f in futs:
@@ -606,10 +687,13 @@ def download_segmented(sess, item, dl, tmp, total, conns, make_bar, cancel):
                 stop.set()
                 save()
                 raise
+    if errors:
+        save()
+        raise errors[0]
     if cancel.is_set():
         save()
         return False
-    if any(sg[2] != sg[1] - sg[0] + 1 for sg in segs):
+    if any(_left(sg) > 0 for sg in segs):
         save()
         raise IOError("incomplete download")
     state_file.unlink(missing_ok=True)
@@ -837,9 +921,9 @@ def run_browser(items, outdir, channel, retries):
                     if "not found" in str(e) or "screenshot:" in str(e) or attempt == retries:
                         status = f"FAILED: {e}"
                         break
-                    wait = min(60, 5 * attempt)
-                    print(f"   {item.name or item.id}: {e} - retry {attempt}/{retries - 1} in {wait}s")
-                    time.sleep(wait)
+                    delay = min(60, 5 * attempt)
+                    print(f"   {item.name or item.id}: {e} - retry {attempt}/{retries - 1} in {delay}s")
+                    time.sleep(delay)
             tag = "ERR" if status.startswith("FAILED") else "OK "
             print(f"{tag} {item.name or item.page}: {status}")
             results.append((item, status))
