@@ -7,15 +7,17 @@ Opens a local page (random port) in an app window, or in your browser.
 """
 import json
 import os
-import random
 import sys
 import re
 import secrets
+import subprocess
+import tempfile
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlparse
 
 if sys.stdout is None:  # windowed .exe has no console
     sys.stdout = sys.stderr = open(os.devnull, "w")
@@ -24,9 +26,13 @@ try:
 except ImportError:
     import ffdl as fgdl
 
+APP_VERSION = "3.1.0"
+GITHUB_REPO = "aadhithcj/ff"
+UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 PORT = 0                            # set in main()
 TOKEN = secrets.token_urlsafe(16)   # the page sends it back on every API call
 SETTINGS_FILE = fgdl.STATE_DIR / "gui.json"
+JOBS_FILE = fgdl.STATE_DIR / "jobs.json"
 DEFAULT_BASE = Path.home() / "Downloads"
 
 
@@ -79,7 +85,7 @@ def solve_challenge_webview(url, timeout=180):
     deadline = time.time() + timeout
     time.sleep(2.0)  # let initial navigation start
     try:
-        while time.time() < deadline and not closed.is_set() and not engine.stop.is_set():
+        while time.time() < deadline and not closed.is_set() and manager.any_active():
             try:
                 title = win.evaluate_js("document.title") or ""
                 body = win.evaluate_js("document.documentElement ? document.documentElement.innerHTML.slice(0, 20000) : ''") or ""
@@ -197,8 +203,41 @@ class Progress:
         self.f["done"] += n
 
 
+class _SilentSess:
+    """Non-interactive wrapper around Session for background link prefetching (never opens WebView)."""
+    def __init__(self, base):
+        self.base = base
+
+    def request(self, method, url, **kw):
+        if self.base.blocked:
+            raise fgdl.NeedBrowser()
+        r = self.base.s.request(method, url, **kw)
+        if fgdl.is_challenge(r):
+            r.close()
+            raise fgdl.NeedBrowser()
+        return r
+
+    def get(self, url, **kw):
+        return self.request("GET", url, **kw)
+
+    def post(self, url, **kw):
+        return self.request("POST", url, **kw)
+
+
+_SHARED_DN_SESS = None
+_SHARED_DN_LOCK = threading.Lock()
+
+
+def _get_dn_sess():
+    global _SHARED_DN_SESS
+    with _SHARED_DN_LOCK:
+        if _SHARED_DN_SESS is None:
+            _SHARED_DN_SESS = fgdl.Session(challenge_solver=solve_challenge_webview)
+        return _SHARED_DN_SESS
+
+
 class Engine:
-    def __init__(self):
+    def __init__(self, on_change=None):
         self.files = []
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -210,6 +249,13 @@ class Engine:
         self.dn_sess = None
         self.msg = ""
         self.cancelling = False
+        self._prefetch = None  # {"page": str, "url": str | None, "done": threading.Event}
+        self._on_change = on_change
+        self._last_save = 0.0
+
+    def _notify(self):
+        if self._on_change:
+            self._on_change()
 
     @property
     def running(self):
@@ -231,6 +277,7 @@ class Engine:
         sess.blocked = False
         if self.dn_sess:
             self.dn_sess.blocked = False
+        self._prefetch = None
         save_settings(base=str(Path(out).parent), conns=self.conns, mirror=self.mirror)
         with self.lock:
             self.files = [{"page": f["page"], "alt": f.get("alt", ""), "name": f["name"], "kind": f.get("kind", "main"),
@@ -239,6 +286,74 @@ class Engine:
         self.stop.clear()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
+        self._notify()
+
+    def pause(self):
+        self.stop.set()
+        self._notify()
+
+    def resume(self):
+        if self.cancelling:
+            return
+        sess.blocked = False
+        if self.dn_sess:
+            self.dn_sess.blocked = False
+        running = self.running
+        with self.lock:
+            for f in self.files:
+                if f["status"] == "failed" or (not running and f["status"] not in ("done", "skipped")):
+                    f["status"], f["error"] = "queued", ""
+                    f.pop("_use_alt", None)
+        if not running and self.files:
+            self.stop.clear()
+            self.msg = ""
+            self.thread = threading.Thread(target=self.run, daemon=True)
+            self.thread.start()
+        self._notify()
+
+    def clear(self):
+        if not self.running and not self.cancelling:
+            with self.lock:
+                self.files = []
+            self.msg = ""
+            self._prefetch = None
+            self._notify()
+
+    def _start_prefetch(self, cur_file):
+        """Resolve the next queued fuckingfast link in the background while cur_file downloads."""
+        if self.stop.is_set() or sess.blocked:
+            return
+        with self.lock:
+            nxt = next((x for x in self.files if x is not cur_file and x["status"] == "queued"), None)
+        if not nxt or not fgdl.is_ff(nxt["page"]):
+            return
+        item = fgdl.Item(nxt["page"])
+        if item.name and (Path(self.out) / item.name).exists():
+            return
+        if self._prefetch and self._prefetch["page"] == nxt["page"]:
+            return
+        slot = {"page": nxt["page"], "url": None, "done": threading.Event()}
+        self._prefetch = slot
+
+        def work():
+            try:
+                if not self.stop.is_set():
+                    slot["url"] = fgdl.resolve(_SilentSess(sess), item)
+            except Exception:
+                slot["url"] = None
+            finally:
+                slot["done"].set()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _take_prefetch(self, f):
+        pf = self._prefetch
+        if not pf or pf["page"] != f["page"]:
+            return None
+        self._prefetch = None
+        if pf["done"].is_set():
+            return pf["url"]
+        return None
 
     def run(self):
         # pick the next queued file each time, so files re-queued while running get done too
@@ -247,40 +362,69 @@ class Engine:
                 f = next((f for f in self.files if f["status"] == "queued"), None)
             if f is None:
                 break
+            pre_dl = self._take_prefetch(f)
+            prim_tries, prim_blocked, alt_blocked = 0, False, False
             for attempt in range(1, 6):
                 if self.stop.is_set():
                     break
                 try:
-                    self.one(f)
+                    self.one(f, pre_dl=pre_dl)
+                    self._notify()
                     if not self.stop.is_set():
-                        self.stop.wait(random.uniform(0.8, 1.8))
+                        self.stop.wait(0.25)
                     break
                 except fgdl.NeedBrowser as e:
-                    if self.mirror and f.get("alt") and not f.get("_use_alt"):
-                        f["_use_alt"], f["status"] = True, "retrying via mirror"
-                        continue
+                    pre_dl = None
+                    if not f.get("_use_alt"):
+                        prim_blocked = True
+                        if self.mirror and f.get("alt") and not alt_blocked:
+                            f["_use_alt"], f["status"] = True, "retrying via mirror"
+                            continue
+                    else:
+                        alt_blocked = True
+                        if not prim_blocked:
+                            f["_use_alt"], f["status"] = False, "retrying primary"
+                            continue
                     f["status"] = "failed"
                     f["error"] = str(e) or "Blocked by challenge - try again later, or use fgdl.py --browser"
+                    self._notify()
                     break
                 except Exception as e:
+                    pre_dl = None
                     if self.stop.is_set():
                         break
                     f["error"] = str(e)
-                    if self.mirror and f.get("alt") and not f.get("_use_alt"):
-                        f["_use_alt"], f["status"] = True, "retrying via mirror"
-                        continue
-                    if "not found" in str(e) or attempt == 5:
+                    if "not found" in str(e).lower():
+                        if not f.get("_use_alt") and self.mirror and f.get("alt") and not alt_blocked:
+                            f["_use_alt"], f["status"] = True, "retrying via mirror"
+                            continue
                         f["status"] = "failed"
+                        self._notify()
+                        break
+                    if not f.get("_use_alt"):
+                        prim_tries += 1
+                        if prim_tries >= 2 and self.mirror and f.get("alt") and not alt_blocked:
+                            f["_use_alt"], f["status"] = True, "retrying via mirror"
+                            continue
+                    else:
+                        alt_blocked = True
+                        if not prim_blocked:
+                            f["_use_alt"], f["status"] = False, "retrying primary"
+                            continue
+                    if attempt == 5:
+                        f["status"] = "failed"
+                        self._notify()
                         break
                     f["status"] = f"retrying ({attempt}/4)"
-                    self.stop.wait(5 * attempt)
+                    self.stop.wait(min(20, 4 * attempt))
         with self.lock:
             for f in self.files:
                 if self.stop.is_set() and f["status"] not in ("done", "skipped", "failed"):
                     f["status"] = "paused"
         self.msg = "Paused - press Resume to continue" if self.stop.is_set() else "All done"
+        self._notify()
 
-    def one(self, f):
+    def one(self, f, pre_dl=None):
         out = Path(self.out)
         use_alt = bool(f.get("_use_alt"))
         item = fgdl.Item(f["alt"] if use_alt else f["page"])
@@ -290,14 +434,15 @@ class Engine:
         s = sess
         if use_alt:
             if self.dn_sess is None:
-                self.dn_sess = fgdl.Session(challenge_solver=solve_challenge_webview)
+                self.dn_sess = _get_dn_sess()
             s = self.dn_sess
 
         def make_bar(total, done):
             f["name"], f["status"] = item.name or f["name"], "downloading"
+            self._start_prefetch(f)
             return Progress(f, total, done)
 
-        status = fgdl.download_item(s, item, out, self.conns, make_bar, self.stop)
+        status = fgdl.download_item(s, item, out, self.conns, make_bar, self.stop, resolved_url=pre_dl)
         f["name"] = item.name or f["name"]
         if status == "skipped (exists)":
             f["status"] = "skipped"
@@ -324,6 +469,7 @@ class Engine:
             self.msg = (f"Cancelled - files kept in {self.out}. "
                         "Fetch the same source into this folder to resume.")
             self.cancelling = False
+            self._notify()
             return
         out, deleted = Path(self.out), 0
         with self.lock:
@@ -350,6 +496,103 @@ class Engine:
             self.files = []
         self.msg = f"Cancelled - deleted {deleted} file{'s' * (deleted != 1)}{where}."
         self.cancelling = False
+        self._notify()
+
+    def export_state(self):
+        with self.lock:
+            if not self.files:
+                return None
+            files = []
+            for f in self.files:
+                st = f["status"]
+                if not self.running and st not in ("done", "skipped", "failed"):
+                    st = "paused"
+                files.append({
+                    "page": f["page"],
+                    "alt": f.get("alt", ""),
+                    "name": f["name"],
+                    "kind": f.get("kind", "main"),
+                    "status": st,
+                    "done": int(f.get("done") or 0),
+                    "total": int(f.get("total") or 0),
+                    "error": f.get("error", ""),
+                    "_use_alt": bool(f.get("_use_alt")),
+                })
+        return {
+            "out": self.out,
+            "title": self.title,
+            "conns": self.conns,
+            "mirror": self.mirror,
+            "msg": self.msg,
+            "files": files,
+        }
+
+    def load_state(self, job):
+        if not job or not job.get("files"):
+            return
+        self.out = job.get("out") or ""
+        self.title = job.get("title") or ""
+        try:
+            self.conns = max(1, min(32, int(job.get("conns") or 8)))
+        except (TypeError, ValueError):
+            self.conns = 8
+        self.mirror = bool(job.get("mirror", True))
+        out = Path(self.out) if self.out else None
+        restored = []
+        for f in job["files"]:
+            st = f.get("status") or "paused"
+            done = int(f.get("done") or 0)
+            total = int(f.get("total") or 0)
+            name = fgdl.safe_name(f.get("name")) or f.get("name") or ""
+            if out and name:
+                dest = out / name
+                part = out / (name + ".part")
+                state_file = out / (name + ".part.json")
+                if dest.is_file():
+                    done = total = dest.stat().st_size
+                    st = "done" if st == "done" else "skipped"
+                elif state_file.is_file() and part.is_file():
+                    try:
+                        j = json.loads(state_file.read_text())
+                        total = int(j.get("total") or total)
+                        done = sum(int(sg[2]) for sg in j.get("segs", []))
+                    except Exception:
+                        pass
+                    if st not in ("failed",):
+                        st = "paused"
+                elif part.is_file():
+                    try:
+                        done = part.stat().st_size
+                    except OSError:
+                        pass
+                    if st not in ("failed",):
+                        st = "paused"
+                elif st not in ("done", "skipped", "failed"):
+                    st = "paused"
+            elif st not in ("done", "skipped", "failed"):
+                st = "paused"
+            row = {
+                "page": f["page"],
+                "alt": f.get("alt", ""),
+                "name": f.get("name") or name,
+                "kind": f.get("kind", "main"),
+                "status": st,
+                "done": done,
+                "total": total,
+                "error": f.get("error", ""),
+                "speed": 0.0,
+                "_s": [],
+            }
+            if f.get("_use_alt"):
+                row["_use_alt"] = True
+            restored.append(row)
+        with self.lock:
+            self.files = restored
+        self.stop.set()
+        if any(r["status"] == "paused" for r in restored):
+            self.msg = "Paused - press Resume to continue"
+        else:
+            self.msg = job.get("msg") or "All done"
 
     def status(self):
         now = time.time()
@@ -371,11 +614,352 @@ class Engine:
             row["via"] = "datanodes" if f.get("_use_alt") else "fuckingfast"
             row["mirror"] = bool(f.get("alt"))
             out.append(row)
+        if self.running and now - self._last_save > 3.0:
+            self._last_save = now
+            self._notify()
         return {"running": self.running, "cancelling": self.cancelling, "files": out, "speed": speed,
                 "done": tot_done, "total": tot_all, "out": self.out, "title": self.title, "msg": self.msg}
 
 
-engine = Engine()
+def _empty_draft():
+    st = load_settings()
+    return {
+        "url": "",
+        "title": "",
+        "files": [],
+        "selected": [],
+        "out": "",
+        "conns": int(st.get("conns", 8) or 8),
+        "mirror": bool(st.get("mirror", True)),
+        "mirrors": {"primary": 0, "mirror": 0},
+    }
+
+
+class TabManager:
+    def __init__(self, jobs_file=JOBS_FILE):
+        self.jobs_file = Path(jobs_file)
+        self.lock = threading.RLock()
+        self.tabs = []
+        self.active_id = ""
+        self._load()
+
+    def _new_tab_obj(self, tab_id=None, draft=None, job=None):
+        tid = tab_id or secrets.token_hex(4)
+        eng = Engine(on_change=self.save)
+        if job:
+            eng.load_state(job)
+        d = _empty_draft()
+        if isinstance(draft, dict):
+            d.update({k: draft[k] for k in d if k in draft})
+        return {"id": tid, "draft": d, "engine": eng}
+
+    def _load(self):
+        loaded = False
+        if self.jobs_file.exists():
+            try:
+                data = json.loads(self.jobs_file.read_text(encoding="utf-8"))
+                for t in data.get("tabs", []):
+                    self.tabs.append(self._new_tab_obj(t.get("id"), t.get("draft"), t.get("job")))
+                self.active_id = data.get("active") or ""
+                loaded = bool(self.tabs)
+            except Exception:
+                self.tabs = []
+        if not loaded:
+            t = self._new_tab_obj()
+            self.tabs = [t]
+            self.active_id = t["id"]
+        elif not any(t["id"] == self.active_id for t in self.tabs):
+            self.active_id = self.tabs[0]["id"]
+
+    def save(self):
+        if not self.jobs_file:
+            return
+        with self.lock:
+            payload = {
+                "active": self.active_id,
+                "tabs": [
+                    {
+                        "id": t["id"],
+                        "draft": t["draft"],
+                        "job": t["engine"].export_state(),
+                    }
+                    for t in self.tabs
+                ],
+            }
+            try:
+                self.jobs_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.jobs_file.with_name(self.jobs_file.name + ".tmp")
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                fgdl._replace_retry(tmp, self.jobs_file, best_effort=True)
+            except OSError:
+                pass
+
+    def get(self, tab_id=None):
+        with self.lock:
+            tid = tab_id or self.active_id
+            for t in self.tabs:
+                if t["id"] == tid:
+                    return t
+            return self.tabs[0]
+
+    def any_active(self):
+        with self.lock:
+            return any(not t["engine"].stop.is_set() for t in self.tabs)
+
+    def new_tab(self):
+        with self.lock:
+            t = self._new_tab_obj()
+            self.tabs.append(t)
+            self.active_id = t["id"]
+        self.save()
+        return t
+
+    def select_tab(self, tab_id):
+        with self.lock:
+            if any(t["id"] == tab_id for t in self.tabs):
+                self.active_id = tab_id
+        self.save()
+
+    def close_tab(self, tab_id):
+        with self.lock:
+            idx = next((i for i, t in enumerate(self.tabs) if t["id"] == tab_id), None)
+            if idx is None:
+                return
+            tab = self.tabs[idx]
+            if tab["engine"].running or tab["engine"].cancelling:
+                raise ValueError("Pause or cancel this download before closing the tab.")
+            self.tabs.pop(idx)
+            if not self.tabs:
+                fresh = self._new_tab_obj()
+                self.tabs.append(fresh)
+                self.active_id = fresh["id"]
+            elif self.active_id == tab_id:
+                self.active_id = self.tabs[min(idx, len(self.tabs) - 1)]["id"]
+        self.save()
+
+    def _tab_summary(self, t, idx=1):
+        st = t["engine"].status()
+        files = st["files"]
+        d = t["draft"]
+        if files:
+            n = len(files)
+            fin = sum(1 for f in files if f["status"] in ("done", "skipped"))
+            failed = sum(1 for f in files if f["status"] == "failed")
+            paused = any(f["status"] == "paused" for f in files)
+            known = [f["total"] for f in files if f["total"] > 0]
+            avg = (sum(known) / len(known)) if known else 0
+            est = sum(f["total"] or max(f["done"], avg) for f in files)
+            frac = min(1.0, st["done"] / est) if est else (fin / n if n else 0.0)
+            pct = max(0, min(100, int(frac * 100)))
+            state = "cancelling" if st["cancelling"] else (
+                "running" if st["running"] else (
+                    "done" if fin == n else ("failed" if failed and not paused else "paused")
+                )
+            )
+            label = st["title"] or (Path(st["out"]).name if st["out"] else "") or f"Tab {idx}"
+            if label == "Links" and st["out"]:
+                label = Path(st["out"]).name or label
+            return {
+                "id": t["id"], "label": label, "state": state, "pct": pct,
+                "running": st["running"], "cancelling": st["cancelling"],
+                "fin": fin, "count": n, "failed": failed,
+            }
+        label = d.get("title") or ("Links" if d.get("files") else f"Tab {idx}")
+        state = "ready" if d.get("files") else "idle"
+        return {
+            "id": t["id"], "label": label, "state": state, "pct": 0,
+            "running": False, "cancelling": False,
+            "fin": 0, "count": len(d.get("files") or []), "failed": 0,
+        }
+
+    def status(self, tab_id=None):
+        with self.lock:
+            tabs_snap = list(self.tabs)
+            active = self.get(tab_id)
+            active_id = active["id"]
+        tab_list = [self._tab_summary(t, i) for i, t in enumerate(tabs_snap, 1)]
+        st = active["engine"].status()
+        st["active"] = active_id
+        st["tabs"] = tab_list
+        st["draft"] = dict(active["draft"])
+        return st
+
+    def shutdown(self):
+        with self.lock:
+            tabs_snap = list(self.tabs)
+        for t in tabs_snap:
+            t["engine"].stop.set()
+        for t in tabs_snap:
+            if t["engine"].thread:
+                t["engine"].thread.join(timeout=10)
+            with t["engine"].lock:
+                for f in t["engine"].files:
+                    if f["status"] not in ("done", "skipped", "failed"):
+                        f["status"] = "paused"
+                if any(f["status"] == "paused" for f in t["engine"].files):
+                    t["engine"].msg = "Paused - press Resume to continue"
+        self.save()
+
+
+manager = TabManager()
+
+
+def _ver_tuple(v):
+    nums = [int(x) for x in re.findall(r"\d+", str(v or ""))[:4]]
+    return tuple((nums + [0, 0, 0, 0])[:4]) if nums else (0, 0, 0, 0)
+
+
+def _valid_update_url(u):
+    p = urlparse(u or "")
+    if p.scheme == "https" and (p.hostname or "").endswith(("github.com", "githubusercontent.com")):
+        return True
+    return UPDATE_API.startswith("http://127.0.0.1") and p.hostname == "127.0.0.1"
+
+
+class Updater:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state = "idle"  # idle | checking | available | downloading | installing | latest | error
+        self.version = ""
+        self.url = ""
+        self.size = 0
+        self.done = 0
+        self.error = ""
+        self.notice_id = 0
+
+    def status(self):
+        with self.lock:
+            pct = int(min(100, self.done * 100 / self.size)) if self.size else 0
+            return {
+                "state": self.state,
+                "version": self.version,
+                "pct": pct,
+                "error": self.error,
+                "notice_id": self.notice_id,
+            }
+
+    def check(self, manual=False):
+        with self.lock:
+            if self.state in ("checking", "downloading", "installing"):
+                return
+            self.state = "checking" if manual else self.state
+            self.error = ""
+
+        def work():
+            try:
+                r = fgdl.http.get(
+                    UPDATE_API,
+                    headers={"Accept": "application/vnd.github+json",
+                             "User-Agent": f"FG-Downloader/{APP_VERSION}"},
+                    timeout=10,
+                )
+                try:
+                    if r.status_code != 200:
+                        raise RuntimeError(f"GitHub returned HTTP {r.status_code}")
+                    data = r.json()
+                finally:
+                    r.close()
+                tag = (data.get("tag_name") or "").strip()
+                if _ver_tuple(tag) > _ver_tuple(APP_VERSION):
+                    asset = next(
+                        (a for a in (data.get("assets") or [])
+                         if (a.get("name") or "").lower().endswith("setup.exe")
+                         and _valid_update_url(a.get("browser_download_url"))),
+                        None,
+                    )
+                    if asset:
+                        with self.lock:
+                            self.state = "available"
+                            self.version = tag.lstrip("vV")
+                            self.url = asset["browser_download_url"]
+                            self.size = int(asset.get("size") or 0)
+                            self.done = 0
+                            self.error = ""
+                        return
+                with self.lock:
+                    self.state = "latest" if manual else "idle"
+                    if manual:
+                        self.notice_id += 1
+            except Exception as e:
+                with self.lock:
+                    if manual:
+                        self.state = "error"
+                        self.error = str(e)
+                        self.notice_id += 1
+                    else:
+                        self.state = "idle"
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def install(self):
+        with self.lock:
+            if self.state not in ("available", "error") or not self.url:
+                return
+            self.state = "downloading"
+            self.done = 0
+            self.error = ""
+            url = self.url
+            ver = re.sub(r"[^A-Za-z0-9._-]", "_", self.version or "latest")
+
+        def work():
+            part = Path(tempfile.gettempdir()) / f"FG_Downloader_Setup_{ver}.exe.part"
+            final = Path(tempfile.gettempdir()) / f"FG_Downloader_Setup_{ver}.exe"
+            try:
+                r = fgdl.http.get(
+                    url,
+                    headers={"User-Agent": f"FG-Downloader/{APP_VERSION}"},
+                    stream=True,
+                    timeout=(15, 30),
+                )
+                try:
+                    r.raise_for_status()
+                    total = int(r.headers.get("Content-Length") or 0)
+                    if total:
+                        with self.lock:
+                            self.size = total
+                    with open(part, "wb") as f:
+                        for chunk in r.iter_content(None if fgdl.HAVE_CFFI else fgdl.CHUNK):
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            with self.lock:
+                                self.done += len(chunk)
+                finally:
+                    r.close()
+                if part.stat().st_size < 1024 or part.read_bytes()[:2] != b"MZ":
+                    raise RuntimeError("Downloaded file is not a valid Windows installer.")
+                fgdl._replace_retry(part, final)
+                with self.lock:
+                    self.state = "installing"
+                manager.shutdown()
+                flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                if getattr(sys, "frozen", False):
+                    subprocess.Popen([str(final), "/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS", "/relaunch=1"],
+                                     creationflags=flags)
+                else:
+                    subprocess.Popen([str(final)], creationflags=flags)
+
+                def _exit_soon():
+                    try:
+                        import webview
+                        for w in list(webview.windows):
+                            w.destroy()
+                    except Exception:
+                        pass
+                    os._exit(0)
+
+                threading.Timer(0.25, _exit_soon).start()
+            except Exception as e:
+                part.unlink(missing_ok=True)
+                with self.lock:
+                    self.state = "available" if self.url else "error"
+                    self.error = f"Update failed: {e}"
+                    self.notice_id += 1
+
+        threading.Thread(target=work, daemon=True).start()
+
+
+updater = Updater()
 
 
 def browse_folder():
@@ -407,6 +991,7 @@ def page_html():
     theme = "light" if st.get("theme") == "light" else "dark"
     theme_btn = "Dark" if theme == "light" else "Light"
     return (PAGE.replace("__TOKEN__", TOKEN)
+                .replace("__VERSION__", APP_VERSION)
                 .replace("__THEME__", theme)
                 .replace("__THEME_BTN__", theme_btn)
                 .replace("__MIRROR__", " checked" if st.get("mirror", True) else "")
@@ -438,7 +1023,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.token_ok():
             return self.send(403, "{}")
         if self.path == "/api/status":
-            return self.send(200, json.dumps(engine.status()))
+            st = manager.status()
+            st["update"] = updater.status()
+            return self.send(200, json.dumps(st))
         self.send(404, "{}")
 
     def do_POST(self):
@@ -447,57 +1034,100 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or b"{}")
+            tab = manager.get(body.get("tab_id"))
+            eng = tab["engine"]
+            if self.path == "/api/tab/new":
+                manager.new_tab()
+                return self.send(200, json.dumps(manager.status()))
+            if self.path == "/api/tab/select":
+                manager.select_tab(body["id"])
+                return self.send(200, json.dumps(manager.status()))
+            if self.path == "/api/tab/close":
+                manager.close_tab(body["id"])
+                return self.send(200, json.dumps(manager.status()))
+            if self.path == "/api/tab/draft":
+                if not eng.running and not eng.cancelling:
+                    d = tab["draft"]
+                    for k in ("url", "out", "selected"):
+                        if k in body:
+                            d[k] = body[k]
+                    if "conns" in body:
+                        try:
+                            d["conns"] = max(1, min(32, int(body["conns"])))
+                        except (TypeError, ValueError):
+                            pass
+                    if "mirror" in body:
+                        d["mirror"] = bool(body["mirror"])
+                    manager.save()
+                return self.send(200, "{}")
             if self.path == "/api/scan":
-                return self.send(200, json.dumps(scan(body["url"])))
+                if eng.running or eng.cancelling:
+                    raise ValueError("A transfer is running in this tab. Open a new tab or pause/cancel first.")
+                res = scan(body["url"])
+                if not eng.running and not eng.cancelling:
+                    eng.clear()
+                sel = [f["page"] for f in res["files"]
+                       if f["kind"] == "main" or (f["kind"] == "selective" and re.search(r"english", f["name"], re.I))]
+                st = load_settings()
+                tab["draft"] = {
+                    "url": body["url"],
+                    "title": res["title"],
+                    "files": res["files"],
+                    "selected": sel,
+                    "out": res["out"],
+                    "conns": int(tab["draft"].get("conns") or st.get("conns", 8) or 8),
+                    "mirror": bool(tab["draft"].get("mirror", st.get("mirror", True))),
+                    "mirrors": res["mirrors"],
+                }
+                manager.save()
+                res["draft"] = tab["draft"]
+                return self.send(200, json.dumps(res))
             if self.path == "/api/start":
                 if not all(fgdl.is_supported(f["page"]) and (not f.get("alt") or fgdl.is_dn(f["alt"]))
                            for f in body["files"]):
                     raise ValueError("Only supported host links can be downloaded.")
-                engine.start(body["files"], body["out"], body.get("conns", 8), body.get("title", ""),
-                             body.get("mirror", True))
+                tab["draft"]["out"] = body["out"]
+                tab["draft"]["conns"] = body.get("conns", 8)
+                tab["draft"]["mirror"] = body.get("mirror", True)
+                tab["draft"]["selected"] = [f["page"] for f in body["files"]]
+                eng.start(body["files"], body["out"], body.get("conns", 8), body.get("title", ""),
+                          body.get("mirror", True))
                 return self.send(200, "{}")
             if self.path == "/api/clear":
-                if not engine.running and not engine.cancelling:
-                    with engine.lock:
-                        engine.files = []
-                    engine.msg = ""
+                if not eng.running and not eng.cancelling:
+                    eng.clear()
+                    tab["draft"] = _empty_draft()
+                    manager.save()
                 return self.send(200, "{}")
             if self.path == "/api/theme":
                 save_settings(theme="light" if body.get("theme") == "light" else "dark")
                 return self.send(200, "{}")
             if self.path == "/api/mirror":
                 save_settings(mirror=bool(body.get("on")))
+                tab["draft"]["mirror"] = bool(body.get("on"))
+                manager.save()
                 return self.send(200, "{}")
             if self.path == "/api/cancel":
-                engine.cancel(delete=bool(body.get("delete")))
+                eng.cancel(delete=bool(body.get("delete")))
                 return self.send(200, "{}")
             if self.path == "/api/pause":
-                engine.stop.set()
+                eng.pause()
                 return self.send(200, "{}")
             if self.path == "/api/resume":
-                if engine.cancelling:
-                    return self.send(200, "{}")
-                sess.blocked = False
-                if engine.dn_sess:
-                    engine.dn_sess.blocked = False
-                running = engine.running
-                with engine.lock:
-                    for f in engine.files:
-                        if f["status"] == "failed" or (not running and f["status"] not in ("done", "skipped")):
-                            f["status"], f["error"] = "queued", ""
-                            f.pop("_use_alt", None)
-                if not running:
-                    engine.stop.clear()
-                    engine.msg = ""
-                    engine.thread = threading.Thread(target=engine.run, daemon=True)
-                    engine.thread.start()
+                eng.resume()
                 return self.send(200, "{}")
             if self.path == "/api/browse":
                 return self.send(200, json.dumps({"path": browse_folder()}))
             if self.path == "/api/open":
-                if engine.out and Path(engine.out).is_dir() and hasattr(os, "startfile"):
-                    os.startfile(engine.out)
+                if eng.out and Path(eng.out).is_dir() and hasattr(os, "startfile"):
+                    os.startfile(eng.out)
                 return self.send(200, "{}")
+            if self.path == "/api/update/check":
+                updater.check(manual=True)
+                return self.send(200, json.dumps(updater.status()))
+            if self.path == "/api/update/install":
+                updater.install()
+                return self.send(200, json.dumps(updater.status()))
         except Exception as e:
             return self.send(400, json.dumps({"error": str(e)}))
         self.send(404, "{}")
@@ -545,7 +1175,7 @@ button,input,textarea{font:inherit;color:inherit}
 .hidden{display:none!important}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 
-.app{height:100vh;height:100dvh;display:grid;grid-template-rows:auto auto minmax(0,1fr) auto}
+.app{height:100vh;height:100dvh;display:grid;grid-template-rows:auto auto auto minmax(0,1fr) auto}
 
 /* ---------------------------------------------------------------- top bar */
 .topbar{display:flex;align-items:center;gap:16px;height:54px;padding:0 20px;border-bottom:2px solid var(--line);background:var(--panel)}
@@ -554,6 +1184,35 @@ button,input,textarea{font:inherit;color:inherit}
 .brand-note{font:600 9px var(--ui);letter-spacing:.16em;text-transform:uppercase;color:var(--mute);margin-left:6px;white-space:nowrap}
 .top-right{margin-left:auto;display:flex;align-items:center;gap:10px}
 .hostnote{font:600 9px var(--ui);letter-spacing:.16em;text-transform:uppercase;color:var(--mute)}
+
+/* ---------------------------------------------------------------- tab bar */
+.tabbar{display:flex;align-items:flex-end;gap:8px;height:42px;padding:6px 20px 0;border-bottom:1px solid var(--line);background:var(--bg);min-width:0}
+.tabs-list{display:flex;align-items:flex-end;gap:5px;min-width:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;height:100%}
+.tabs-list::-webkit-scrollbar{display:none}
+.tab{display:inline-flex;align-items:center;gap:8px;height:35px;max-width:240px;min-width:128px;padding:0 8px 0 11px;
+background:var(--panel-2);color:var(--mute);border:1px solid var(--rule);border-bottom:0;border-radius:0;cursor:pointer;
+font:600 10px var(--ui);letter-spacing:.09em;text-transform:uppercase;white-space:nowrap;position:relative;flex:none;
+transition:background-color .1s,color .1s,border-color .1s}
+.tab:hover{background:var(--panel);color:var(--ink);border-color:var(--mute)}
+.tab.active{background:var(--panel);color:var(--ink);border-color:var(--line);height:36px;margin-bottom:-1px;padding-bottom:1px;
+box-shadow:inset 0 3px 0 var(--accent);z-index:2}
+.t-dot{width:7px;height:7px;flex:none;border:1px solid currentColor;background:transparent}
+.t-dot.s-running{background:var(--accent);border-color:var(--ink);animation:pulse 1s steps(2) infinite}
+.t-dot.s-paused{border-style:dashed;border-color:var(--ink)}
+.t-dot.s-done{background:var(--ink);border-color:var(--ink)}
+.t-dot.s-failed{background:var(--danger);border-color:var(--ink)}
+.t-dot.s-ready{background:var(--mute);border-color:var(--mute)}
+.t-dot.s-idle{border-color:var(--faint)}
+.t-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.t-meta{font:600 9px var(--mono);color:var(--mute);padding-left:2px;flex:none;font-variant-numeric:tabular-nums}
+.tab.active .t-meta{color:var(--ink)}
+.t-close{display:inline-grid;place-items:center;width:20px;height:20px;padding:0;margin-left:2px;flex:none;
+background:transparent;border:1px solid transparent;border-radius:0;font:600 13px/1 var(--mono);color:var(--mute);cursor:pointer}
+.t-close:hover{background:var(--danger);color:var(--danger-ink);border-color:var(--line)}
+.tab-add{flex:none;display:inline-flex;align-items:center;gap:5px;height:28px;margin-bottom:4px;padding:0 10px;
+background:transparent;color:var(--ink);border:1px solid var(--rule);border-radius:0;cursor:pointer;
+font:700 9.5px var(--ui);letter-spacing:.11em;text-transform:uppercase;transition:background-color .1s,color .1s,border-color .1s}
+.tab-add:hover{background:var(--ink);color:var(--inv-ink);border-color:var(--line)}
 
 /* ---------------------------------------------------------------- buttons */
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:34px;padding:0 12px;background:transparent;
@@ -735,7 +1394,7 @@ border:1px solid var(--line);font:600 9.5px/1.5 var(--mono);letter-spacing:.04em
   .pane-head{position:sticky;top:0;z-index:7}
 }
 @media(max-width:660px){
-  .topbar{padding:0 14px}
+  .topbar,.tabbar{padding:0 14px}
   .brand-note,.hostnote{display:none}
   .sourcebar{grid-template-columns:minmax(0,1fr) auto;padding:10px 14px 12px;gap:8px}
   .source-label{display:none}
@@ -759,13 +1418,18 @@ border:1px solid var(--line);font:600 9.5px/1.5 var(--mono);letter-spacing:.04em
 <header class="topbar">
   <div class="brand">
     <span class="brand-block">FG</span>
-    <span class="brand-note">FG Downloader</span>
+    <span class="brand-note">FG Downloader · v__VERSION__</span>
   </div>
   <div class="top-right">
-    <span class="hostnote">Desktop app</span>
+    <button class="btn btn-tiny" id="updateBtn" onclick="doUpdate()" aria-label="Check for updates">Check update</button>
     <button class="btn btn-tiny" id="themeBtn" onclick="toggleTheme()" aria-label="Switch colour theme">__THEME_BTN__</button>
   </div>
 </header>
+
+<nav class="tabbar" aria-label="Download tabs">
+  <div class="tabs-list" id="tabsList" role="tablist"></div>
+  <button type="button" class="tab-add" id="addTabBtn" onclick="newTab()" title="Open a new download tab">+ New tab</button>
+</nav>
 
 <section class="sourcebar">
   <label class="source-label" for="url">Source</label>
@@ -909,8 +1573,8 @@ border:1px solid var(--line);font:600 9.5px/1.5 var(--mono);letter-spacing:.04em
 const TOKEN='__TOKEN__';
 const FIN=['done','skipped'];
 const $=id=>document.getElementById(id);
-let files=[],sel=new Set(),title='',last=null,confirming=false,timer=null,toastTimer=null,intro=false,scanning=false;
-let mode='',rowCache=[],lastMsg='';
+let files=[],sel=new Set(),title='',mirrors={primary:0,mirror:0},last=null,confirming=false,timer=null,toastTimer=null,intro=false,scanning=false;
+let mode='',rowCache=[],lastMsg='',activeTabId='',tabSig='',draftTimer=null,lastNotice=0,mutSeq=0;
 let theme=document.documentElement.dataset.theme;
 
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
@@ -926,7 +1590,7 @@ async function post(p,b){
   if(!r.ok)throw new Error(j.error||'Something went wrong. Try again.');
   return j;
 }
-async function api(p){try{await post(p);poll()}catch(e){toast(e.message)}}
+async function api(p){try{await post(p,{tab_id:activeTabId});poll()}catch(e){toast(e.message)}}
 function toast(msg){
   const t=$('toast');t.textContent=msg;t.classList.remove('hidden');
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.add('hidden'),7000);
@@ -937,9 +1601,82 @@ function toggleTheme(){
   $('themeBtn').textContent=theme==='light'?'Dark':'Light';
   post('theme',{theme}).catch(()=>{});
 }
-function setMirror(){post('mirror',{on:$('mirror').checked}).catch(()=>{})}
+function setMirror(){post('mirror',{tab_id:activeTabId,on:$('mirror').checked}).catch(()=>{})}
 function bump(n){
   const i=$('conns');i.value=Math.max(1,Math.min(32,(+i.value||8)+n));
+  syncDraft(true);
+}
+function syncDraft(immediate){
+  if(mode!=='pick'||!activeTabId)return;
+  clearTimeout(draftTimer);
+  const send=()=>post('tab/draft',{
+    tab_id:activeTabId,
+    url:$('url').value,
+    out:$('out').value,
+    conns:+$('conns').value||8,
+    mirror:$('mirror').checked,
+    selected:[...sel],
+  }).catch(()=>{});
+  if(immediate)send();else draftTimer=setTimeout(send,250);
+}
+
+/* ------------------------------------------------------------------ tabs */
+function tabMetaText(t){
+  if(t.state==='cancelling')return'STOP';
+  if(t.state==='running'||t.state==='paused')return`${t.pct}%`;
+  if(t.state==='done')return'DONE';
+  if(t.state==='failed')return'ERR';
+  if(t.state==='ready')return`${t.count}F`;
+  return'';
+}
+function renderTabs(s){
+  const tabs=s.tabs||[];
+  const sig=JSON.stringify([s.active,tabs]);
+  if(sig===tabSig)return;
+  tabSig=sig;
+  $('tabsList').innerHTML=tabs.map(t=>{
+    const on=t.id===s.active;
+    const meta=tabMetaText(t);
+    const canClose=tabs.length>1&&!t.running&&!t.cancelling;
+    return `<div class="tab ${on?'active':''}" role="tab" aria-selected="${on}" tabindex="0"
+      onclick="selectTab('${t.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectTab('${t.id}')}"
+      title="${esc(t.label)}">
+      <span class="t-dot s-${t.state}" aria-hidden="true"></span>
+      <span class="t-name">${esc(t.label)}</span>
+      ${meta?`<span class="t-meta">${meta}</span>`:''}
+      ${canClose?`<button type="button" class="t-close" aria-label="Close ${esc(t.label)}" onmousedown="event.stopPropagation()" onclick="closeTab(event,'${t.id}')">×</button>`:''}
+    </div>`;
+  }).join('');
+}
+function applyTabState(s){
+  activeTabId=s.active||'';
+  confirming=false;mode='';rowCache=[];lastMsg='';
+  $('scanErr').textContent='';$('startErr').textContent='';
+  const d=s.draft||{};
+  $('url').value=d.url||'';grow();
+  files=d.files||[];
+  title=d.title||'';
+  sel=new Set(d.selected||[]);
+  mirrors=d.mirrors||{primary:0,mirror:0};
+  $('out').value=d.out||'';
+  $('conns').value=d.conns||8;
+  $('mirror').checked=d.mirror!==false;
+  $('mPrimary').textContent=files.length?mirrors.primary:'—';
+  $('mMirror').textContent=files.length?mirrors.mirror:'—';
+  $('gtitle').textContent=title||'No source';
+}
+async function newTab(){
+  syncDraft(true);mutSeq++;
+  try{const s=await post('tab/new');render(s)}catch(e){toast(e.message)}
+}
+async function selectTab(id){
+  if(id===activeTabId)return;
+  syncDraft(true);mutSeq++;
+  try{const s=await post('tab/select',{id});render(s)}catch(e){toast(e.message)}
+}
+async function closeTab(e,id){
+  e.stopPropagation();mutSeq++;
+  try{const s=await post('tab/close',{id});render(s)}catch(e){toast(e.message)}
 }
 
 /* ------------------------------------------------------------------ scan */
@@ -950,14 +1687,14 @@ async function doScan(){
   $('scanErr').textContent='';b.disabled=true;b.classList.add('busy');
   b.querySelector('.btn-label').textContent='Fetching';
   try{
-    const d=await post('scan',{url:$('url').value});
-    if(last&&!busy()){try{await post('clear')}catch(e){}}
-    files=d.files||[];title=d.title||'';
-    sel=new Set(files.filter(f=>f.kind==='main'||(f.kind==='selective'&&/english/i.test(f.name))).map(f=>f.page));
+    const d=await post('scan',{url:$('url').value,tab_id:activeTabId});
+    const dr=d.draft||{};
+    files=d.files||[];title=d.title||'';mirrors=d.mirrors||{primary:0,mirror:0};
+    sel=new Set(dr.selected||files.filter(f=>f.kind==='main'||(f.kind==='selective'&&/english/i.test(f.name))).map(f=>f.page));
     $('gtitle').textContent=d.title||'Links';
     $('out').value=d.out||'';
-    $('mPrimary').textContent=d.mirrors?d.mirrors.primary:0;
-    $('mMirror').textContent=d.mirrors?d.mirrors.mirror:0;
+    $('mPrimary').textContent=mirrors.primary;
+    $('mMirror').textContent=mirrors.mirror;
     $('gsub').textContent=`${files.length} part${files.length===1?'':'s'} · ${sel.size} selected`;
     intro=true;
     renderPick();
@@ -1018,7 +1755,7 @@ function renderPick(){
 function tog(i){
   const p=files[i].page;
   if(sel.has(p))sel.delete(p);else sel.add(p);
-  renderPick();
+  renderPick();syncDraft(true);
 }
 function rowTog(e,i){
   if(e.target.closest('input,label,button'))return;
@@ -1028,32 +1765,33 @@ function toggleKind(k){
   const group=files.filter(f=>f.kind===k);
   const all=group.every(f=>sel.has(f.page));
   group.forEach(f=>all?sel.delete(f.page):sel.add(f.page));
-  renderPick();
+  renderPick();syncDraft(true);
 }
 function selectAll(on){
   if(on)files.forEach(f=>sel.add(f.page));else sel.clear();
-  renderPick();
+  renderPick();syncDraft(true);
 }
 async function clearAll(){
-  try{await post('clear')}catch(e){}
-  files=[];sel.clear();title='';
+  try{await post('clear',{tab_id:activeTabId})}catch(e){}
+  files=[];sel.clear();title='';mirrors={primary:0,mirror:0};
+  $('url').value='';grow();$('out').value='';
   $('gtitle').textContent='No source';$('gsub').textContent='Paste a link to load a manifest';
   $('mPrimary').textContent='—';$('mMirror').textContent='—';$('startErr').textContent='';
   renderPick();
   await poll();
 }
-async function browse(){try{const d=await post('browse');if(d.path)$('out').value=d.path.replace(/\//g,'\\')}catch(e){}}
+async function browse(){try{const d=await post('browse');if(d.path){$('out').value=d.path.replace(/\//g,'\\');syncDraft(true)}}catch(e){}}
 async function start(){
   const chosen=files.filter(f=>sel.has(f.page));
   if(!chosen.length)return;
   $('startErr').textContent='';
   try{
-    await post('start',{files:chosen,out:$('out').value,conns:+$('conns').value,title,mirror:$('mirror').checked});
+    await post('start',{tab_id:activeTabId,files:chosen,out:$('out').value,conns:+$('conns').value,title,mirror:$('mirror').checked});
     confirming=false;await poll();
   }catch(e){$('startErr').textContent=e.message}
 }
 function askCancel(on){confirming=on;if(last)render(last)}
-async function doCancel(del){confirming=false;try{await post('cancel',{delete:del})}catch(e){toast(e.message)}poll()}
+async function doCancel(del){confirming=false;try{await post('cancel',{tab_id:activeTabId,delete:del})}catch(e){toast(e.message)}poll()}
 
 /* ------------------------------------------------------------------ transfer */
 function statusInfo(f){
@@ -1146,7 +1884,48 @@ function renderTransfer(s){
   $('confirmText').textContent=`Stop this download. Also delete the ${n} file${n===1?'':'s'} it saved (finished and partial)?`;
   $('startBtn').disabled=true;
 }
+function renderUpdate(u){
+  if(!u)return;
+  const b=$('updateBtn');
+  if(!b)return;
+  b.classList.remove('btn-primary','busy');
+  b.disabled=false;
+  if(u.state==='available'){
+    b.classList.add('btn-primary');
+    b.textContent=`Update v${u.version}`;
+  }else if(u.state==='downloading'){
+    b.classList.add('btn-primary','busy');
+    b.disabled=true;
+    b.textContent=`Updating ${u.pct}%`;
+  }else if(u.state==='installing'){
+    b.classList.add('btn-primary');
+    b.disabled=true;
+    b.textContent='Installing…';
+  }else if(u.state==='checking'){
+    b.disabled=true;
+    b.textContent='Checking…';
+  }else{
+    b.textContent='Check update';
+  }
+  if(u.notice_id&&u.notice_id!==lastNotice){
+    lastNotice=u.notice_id;
+    if(u.error)toast(u.error);
+    else if(u.state==='latest')toast('You are on the latest version (v__VERSION__).');
+  }
+}
+async function doUpdate(){
+  const st=last&&last.update?last.update.state:'idle';
+  try{
+    if(st==='available')await post('update/install');
+    else await post('update/check');
+    poll();
+  }catch(e){toast(e.message)}
+}
+
 function render(s){
+  renderTabs(s);
+  renderUpdate(s.update);
+  if(s.active&&s.active!==activeTabId)applyTabState(s);
   last=s;
   const has=s.files.length;
   $('readout').classList.toggle('hidden',!has);
@@ -1167,16 +1946,19 @@ function render(s){
 }
 async function poll(){
   clearTimeout(timer);
+  const seq=mutSeq;
   try{
     const s=await (await fetch('/api/status',{headers:{'X-Token':TOKEN}})).json();
-    render(s);
+    if(seq===mutSeq)render(s);
   }catch(e){}
-  timer=setTimeout(poll,busy()?1000:2500);
+  const anyBusy=!!last&&((last.tabs||[]).some(t=>t.running||t.cancelling)||last.running||last.cancelling||(last.update&&(last.update.state==='checking'||last.update.state==='downloading'||last.update.state==='installing')));
+  timer=setTimeout(poll,anyBusy?1000:2500);
 }
 
 /* ------------------------------------------------------------------ boot */
 const grow=()=>{const t=$('url');t.style.height='auto';t.style.height=Math.min(t.scrollHeight+2,128)+'px'};
-$('url').addEventListener('input',grow);
+$('url').addEventListener('input',()=>{grow();syncDraft(false)});
+$('out').addEventListener('input',()=>syncDraft(false));
 $('url').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();doScan()}});
 $('themeBtn').textContent=theme==='light'?'Dark':'Light';
 $('conns').addEventListener('change',()=>bump(0));
@@ -1193,6 +1975,7 @@ def main():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     PORT = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Timer(2.0, updater.check, kwargs={"manual": False}).start()
     url = f"http://127.0.0.1:{PORT}"
     try:
         import webview  # pywebview: real app window
@@ -1207,9 +1990,7 @@ def main():
                 time.sleep(3600)
         except KeyboardInterrupt:
             pass
-    engine.stop.set()
-    if engine.thread:
-        engine.thread.join(timeout=10)  # let downloads save their resume state
+    manager.shutdown()
 
 
 if __name__ == "__main__":

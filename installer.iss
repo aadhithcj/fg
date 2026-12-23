@@ -2,7 +2,7 @@
 ; Installs per user (no admin prompt) into %LOCALAPPDATA%\Programs\FG Downloader.
 
 #define AppName "FG Downloader"
-#define AppVersion "1.1.0"
+#define AppVersion "3.1.0"
 #define AppExe "FG Downloader.exe"
 
 [Setup]
@@ -38,3 +38,10 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: ShouldRelaunch
+
+[Code]
+function ShouldRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;

@@ -1,4 +1,4 @@
-# FF Downloader - project context
+   # FF Downloader - project context
 
 Download manager + app for fuckingfast.co links (FitGirl repacks). Built with Claude, Oct 2026.
 
